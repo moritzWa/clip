@@ -28,6 +28,7 @@ pub struct Capture {
     file_done: bool,
     expects_image: bool,
     pub source: Option<String>,
+    pub source_path: Option<String>,
 }
 
 #[derive(Default)]

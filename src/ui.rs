@@ -35,6 +35,10 @@ struct Ivars {
     rows: RefCell<Vec<Hit>>,
     recent: RefCell<Vec<Hit>>,
     thumbnails: RefCell<crate::thumbnails::Thumbnails>,
+    link_images: RefCell<crate::thumbnails::Thumbnails>,
+    links: crate::links::Worker,
+    link_card: RefCell<Option<crate::link_card::LinkCard>>,
+    app_icons: RefCell<crate::app_icons::AppIcons>,
     marked: RefCell<HashSet<String>>,
     paste_queue: RefCell<VecDeque<store::Preview>>,
     paste_timer: RefCell<Option<Retained<NSTimer>>>,
@@ -124,11 +128,16 @@ define_class!(
                 .get(row as usize)
                 .cloned();
             hit.map(|hit| {
-                let title = self.ivars().store.borrow().list_title(&hit);
+                let link = if hit.kind == "link" { self.ivars().store.borrow().link(&hit.id) } else { None };
+                let title = link.as_ref().filter(|m| !m.title.is_empty()).map(|m| m.title.clone()).unwrap_or_else(|| self.ivars().store.borrow().list_title(&hit));
                 let thumbnail = if hit.kind == "image" || hit.kind == "file" {
                     let path = self.ivars().store.borrow().thumbnail_path(&hit.id);
                     path.and_then(|path| self.ivars().thumbnails.borrow_mut().get(&path))
-                } else { None };
+                } else if let Some(link) = link.as_ref() {
+                    if link.icon_path.is_empty() { None } else { self.ivars().thumbnails.borrow_mut().get(std::path::Path::new(&link.icon_path)) }
+                } else {
+                    self.ivars().app_icons.borrow_mut().path(&hit.source, &hit.source_path).and_then(|p| self.ivars().thumbnails.borrow_mut().get(&p))
+                };
                 design::cell(&title, &hit.kind, thumbnail.as_deref(), self.ivars().marked.borrow().contains(&hit.id), self.mtm())
             })
         }
@@ -183,6 +192,7 @@ define_class!(
             self.poll_query();
             self.poll_ocr();
             self.poll_thumbnails();
+            self.poll_links();
             self.update_list_fade();
             if self.isVisible() {
                 if let Some(video) = self.ivars().video.borrow().as_ref() { video.update(); }
@@ -223,6 +233,10 @@ impl ClipPanel {
             rows: RefCell::new(rows),
             recent: RefCell::new(recent),
             thumbnails: RefCell::new(crate::thumbnails::Thumbnails::new()),
+            link_images: RefCell::new(crate::thumbnails::Thumbnails::with_size(1000, 6)),
+            links: crate::links::Worker::new(store::data_dir()),
+            link_card: RefCell::new(None),
+            app_icons: RefCell::new(crate::app_icons::AppIcons::new(store::data_dir().join("link-cache"))),
             marked: RefCell::new(HashSet::new()),
             paste_queue: RefCell::new(VecDeque::new()),
             paste_timer: RefCell::new(None),
@@ -474,6 +488,9 @@ impl ClipPanel {
         *self.ivars().text.borrow_mut() = Some(text);
         *self.ivars().image.borrow_mut() = Some(image);
         *self.ivars().document.borrow_mut() = document;
+        let card = crate::link_card::LinkCard::new(mtm);
+        content.addSubview(&card.view);
+        *self.ivars().link_card.borrow_mut() = Some(card);
         let video = crate::video::VideoPreview::new(mtm);
         content.addSubview(&video);
         *self.ivars().video.borrow_mut() = Some(video);
@@ -529,7 +546,7 @@ impl ClipPanel {
         }
         if let Some(text) = self.ivars().text_scroll.borrow().as_ref() {
             text.setHidden(
-                matches!(self.ivars().preview_kind.get(), 2 | 3)
+                matches!(self.ivars().preview_kind.get(), 2 | 3 | 4)
                     || (expanded && self.ivars().preview_kind.get() == 1),
             );
         }
@@ -604,6 +621,11 @@ impl ClipPanel {
                 NSSize::new(preview_w, preview_h),
             ));
         }
+        if let Some(card) = self.ivars().link_card.borrow().as_ref() {
+            card.view.setHidden(self.ivars().preview_kind.get() != 4);
+            let frame = if expanded { design::expanded_preview_frame(w, h) } else { rect(preview_x, design::FOOTER + meta_h + 6.0, preview_w, preview_h) };
+            card.layout(frame);
+        }
         if let Some(video) = self.ivars().video.borrow().as_ref() {
             video.setHidden(self.ivars().preview_kind.get() != 3);
             let frame = if expanded { design::expanded_preview_frame(w, h) } else {
@@ -645,7 +667,7 @@ impl ClipPanel {
         }
         if let Some(screen) = NSScreen::mainScreen(self.mtm()) {
             let vis = screen.visibleFrame();
-            let size = NSSize::new(design::WIDTH, design::HEIGHT);
+            let size = design::panel_window_size(vis.size);
             self.setFrame_display(
                 NSRect::new(
                     NSPoint::new(
@@ -675,7 +697,7 @@ impl ClipPanel {
             let size = if expanded {
                 design::preview_window_size(visible.size)
             } else {
-                NSSize::new(design::WIDTH, design::HEIGHT)
+                design::panel_window_size(visible.size)
             };
             self.setFrame_display(
                 rect(
@@ -795,7 +817,11 @@ impl ClipPanel {
         self.refresh_results();
     }
 
-    fn refresh_results(&self) {
+    fn refresh_results(&self) { self.reload_results(false); }
+
+    fn reload_results(&self, keep: bool) {
+        let selected = if keep { self.ivars().table.borrow().as_ref().and_then(|t| self.ivars().rows.borrow().get(t.selectedRow() as usize).map(|h| h.id.clone())) } else { None };
+        let origin = self.ivars().list_scroll.borrow().as_ref().map(|s| s.contentView().bounds().origin);
         let text = self.ivars().query.borrow().clone();
         let kind = match self.ivars().filter_index.get() {
             1 => Some("text"),
@@ -811,11 +837,17 @@ impl ClipPanel {
         } else {
             self.ivars().store.borrow().search(&text, 80)
         };
+        let row = selected.as_ref().and_then(|id| hits.iter().position(|h| &h.id == id)).unwrap_or(0) as isize;
         *self.ivars().rows.borrow_mut() = hits;
         if let Some(table) = self.ivars().table.borrow().as_ref() {
             table.reloadData();
         }
-        self.select_row(0);
+        self.select_row(row);
+        if keep {
+            if let (Some(origin), Some(scroll)) = (origin, self.ivars().list_scroll.borrow().as_ref()) {
+                scroll.contentView().scrollToPoint(origin); scroll.reflectScrolledClipView(&scroll.contentView());
+            }
+        }
     }
 
     fn poll_ocr(&self) {
@@ -858,8 +890,19 @@ impl ClipPanel {
         }
     }
 
+    fn poll_links(&self) {
+        let mut changed = false;
+        while self.ivars().links.results.try_recv().is_ok() { changed = true; }
+        if changed {
+            *self.ivars().recent.borrow_mut() = self.ivars().store.borrow().recent(200);
+            if self.isVisible() { self.reload_results(true); }
+        }
+    }
+
     fn poll_thumbnails(&self) {
-        let changed = self.ivars().thumbnails.borrow_mut().poll();
+        let changed = self.ivars().thumbnails.borrow_mut().poll() | self.ivars().app_icons.borrow_mut().poll();
+        let hero_changed = self.ivars().link_images.borrow_mut().poll();
+        if hero_changed && self.isVisible() && self.ivars().preview_kind.get() == 4 { self.show_selected(); }
         if changed && self.isVisible() && !self.ivars().previewing.get() {
             self.refresh_thumbnail_rows();
         }
@@ -947,6 +990,12 @@ impl ClipPanel {
         for (row, _, _) in self.ivars().info.borrow().iter() {
             row.setHidden(false);
         }
+        let link = if preview.kind == "link" { self.ivars().store.borrow().link(&id) } else { None };
+        if let Some(link) = link.as_ref() {
+            self.ivars().links.prioritize(&id, &link.url);
+            let image = if link.image_path.is_empty() { None } else { self.ivars().link_images.borrow_mut().get(std::path::Path::new(&link.image_path)) };
+            if let Some(card) = self.ivars().link_card.borrow_mut().as_mut() { card.set(link, image.as_deref()); }
+        }
         let is_video = preview.file_path.as_ref().is_some_and(|p| p.exists() && crate::video::is_video(p));
         if let Some(video) = self.ivars().video.borrow().as_ref() {
             video.load(preview.file_path.as_deref().filter(|_| is_video), self.isVisible());
@@ -954,7 +1003,9 @@ impl ClipPanel {
         let is_document = !is_video && preview.image_path.is_none()
             && preview.file_path.as_ref().is_some_and(|p| p.exists())
             && self.ivars().document.borrow().is_some();
-        self.ivars().preview_kind.set(if is_video {
+        self.ivars().preview_kind.set(if link.is_some() {
+            4
+        } else if is_video {
             3
         } else if is_document {
             2
@@ -973,7 +1024,7 @@ impl ClipPanel {
             document.setHidden(!is_document);
         }
         if let Some(scroll) = self.ivars().text_scroll.borrow().as_ref() {
-            scroll.setHidden(is_document || is_video);
+            scroll.setHidden(is_document || is_video || link.is_some());
         }
         self.layout();
         if let Some(text) = self.ivars().text.borrow().as_ref() {
@@ -981,7 +1032,7 @@ impl ClipPanel {
         }
         if let Some(image) = self.ivars().image.borrow().as_ref() {
             let path = preview.image_path.clone().or(preview.file_path.clone());
-            if let Some(path) = path.filter(|_| !is_document && !is_video) {
+            if let Some(path) = path.filter(|_| !is_document && !is_video && link.is_none()) {
                 if preview.image_path.is_some() {
                     image.setImage(
                         NSImage::initWithContentsOfFile(
@@ -1055,7 +1106,7 @@ impl ClipPanel {
         }
         self.resize_for_preview(true);
         self.layout();
-        if matches!(self.ivars().preview_kind.get(), 1 | 3) {
+        if matches!(self.ivars().preview_kind.get(), 1 | 3 | 4) {
             self.makeFirstResponder(None);
             return;
         }
@@ -1323,7 +1374,7 @@ impl ClipPanel {
         if count == self.ivars().ignore_change.get() {
             return;
         }
-        let (source, bundle) = front_app();
+        let (source, bundle, app_path) = front_app();
         if matches!(
             bundle.as_str(),
             "com.apple.keychainaccess" | "com.apple.Passwords" | "com.apple.passwordmanager"
@@ -1336,15 +1387,17 @@ impl ClipPanel {
             Some(source)
         };
         let mut capture = self.ivars().capture.borrow_mut();
-        if !capture.begin(count, source) {
+        if !capture.begin(count, source.clone()) {
             return;
         }
+        if capture.source_path.is_none() && capture.source == source { capture.source_path = app_path; }
         let payload = capture.read(&pb);
         // A provider can replace the clipboard while rendering promised data.
         if pb.changeCount() != count {
             return;
         }
         let source = capture.source.clone();
+        let source_path = capture.source_path.clone().unwrap_or_default();
         drop(capture);
         let mut captured = false;
         if let Some(text) = payload.text {
@@ -1352,6 +1405,7 @@ impl ClipPanel {
                 .store
                 .borrow_mut()
                 .insert_text(&text, source.as_deref());
+            self.ivars().store.borrow().record_text_source(&text, source.as_deref().unwrap_or(""), &source_path);
             captured = true;
         }
         let file_path = payload
@@ -1468,9 +1522,9 @@ impl ClipPanel {
     }
 }
 
-fn front_app() -> (String, String) {
+fn front_app() -> (String, String, Option<String>) {
     let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), None);
     };
     let name = app
         .localizedName()
@@ -1480,7 +1534,8 @@ fn front_app() -> (String, String) {
         .bundleIdentifier()
         .map(|s| s.to_string())
         .unwrap_or_default();
-    (name, bundle)
+    let path = app.bundleURL().and_then(|u| u.path()).map(|s| s.to_string());
+    (name, bundle, path)
 }
 
 fn percent_decode(input: &str) -> String {

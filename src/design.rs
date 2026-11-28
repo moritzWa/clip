@@ -5,13 +5,13 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-pub const WIDTH: f64 = 750.0;
-pub const HEIGHT: f64 = 475.0;
+pub const WIDTH: f64 = 1000.0;
+pub const HEIGHT: f64 = 650.0;
 pub const RADIUS: f64 = 26.0;
 pub const HEADER: f64 = 48.0;
 pub const FOOTER: f64 = 12.0;
 pub const ROW: f64 = 30.0;
-pub const LIST_WIDTH: f64 = 360.0;
+pub const LIST_WIDTH: f64 = 420.0;
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -35,6 +35,10 @@ impl PanelSurface {
         let this = Self::alloc(mtm).set_ivars(());
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
+}
+
+pub fn panel_window_size(available: NSSize) -> NSSize {
+    NSSize::new(WIDTH.min(available.width * 0.94), HEIGHT.min(available.height * 0.92))
 }
 
 pub fn preview_window_size(available: NSSize) -> NSSize {
@@ -226,9 +230,9 @@ mod tests {
     use super::*;
     #[test]
     fn spotlight_geometry_leaves_space_for_content() {
-        assert_eq!((WIDTH, HEIGHT), (750.0, 475.0));
+        assert_eq!((WIDTH, HEIGHT), (1000.0, 650.0));
         assert!(HEIGHT - HEADER - FOOTER - 30.0 > ROW * 11.0);
-        assert!((LIST_WIDTH - WIDTH / 2.0).abs() <= 15.0);
+        assert!((LIST_WIDTH - WIDTH * 0.42).abs() <= 1.0);
         assert!(WIDTH - LIST_WIDTH - 32.0 > 350.0);
     }
 
@@ -236,8 +240,8 @@ mod tests {
     fn expanded_preview_uses_both_columns_without_covering_controls() {
         let frame = expanded_preview_frame(WIDTH, HEIGHT);
         assert_eq!(frame.origin.x, 16.0);
-        assert_eq!(frame.size.width, 718.0);
-        assert_eq!(frame.size.height, 399.0);
+        assert_eq!(frame.size.width, 968.0);
+        assert_eq!(frame.size.height, 574.0);
         assert!(frame.origin.y > FOOTER);
         assert!(frame.origin.y + frame.size.height < HEIGHT - HEADER);
     }
@@ -245,7 +249,9 @@ mod tests {
     #[test]
     fn enlarged_preview_fits_small_and_large_screens() {
         let small = preview_window_size(NSSize::new(1024.0, 743.0));
-        assert!(small.width > WIDTH && small.height > HEIGHT);
+        assert!(small.width > 750.0 && small.height > 475.0);
+        let panel = panel_window_size(NSSize::new(1024.0, 743.0));
+        assert!(panel.width < 1024.0 && panel.height < 743.0);
         assert!(small.width < 1024.0 && small.height < 743.0);
         assert_eq!(
             preview_window_size(NSSize::new(3000.0, 2000.0)),

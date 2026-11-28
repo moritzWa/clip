@@ -12,6 +12,7 @@ pub struct Hit {
     pub title: String,
     pub created_at: String,
     pub source: String,
+    pub source_path: String,
     pub kind: String,
 }
 
@@ -59,6 +60,10 @@ impl Store {
                 .contains(&extension.as_str())
                 .then_some(path)
         })
+    }
+
+    pub fn link(&self, id: &str) -> Option<crate::links::Link> {
+        self.conn.prepare_cached("SELECT p.text,COALESCE(m.final_url,p.text),COALESCE(m.title,''),COALESCE(m.description,''),COALESCE(m.site,''),COALESCE(m.image_path,''),COALESCE(m.icon_path,'') FROM parts p LEFT JOIN link_metadata m ON m.entry_id=p.entry_id WHERE p.entry_id=?1 AND p.kind='link' LIMIT 1").ok()?.query_row([id], |r| Ok(crate::links::Link{url:r.get(0)?, final_url:r.get(1)?,title:r.get(2)?,description:r.get(3)?,site:r.get(4)?,image_path:r.get(5)?,icon_path:r.get(6)?})).ok()
     }
 
     pub fn list_title(&self, hit: &Hit) -> String {
@@ -169,6 +174,8 @@ impl Store {
             CREATE VIRTUAL TABLE IF NOT EXISTS parts_fts USING fts5(text, entry_id UNINDEXED, tokenize='unicode61');
             CREATE VIRTUAL TABLE IF NOT EXISTS entry_search USING fts5(title, text, entry_id UNINDEXED, tokenize='unicode61', prefix='2 3');
             CREATE TABLE IF NOT EXISTS entry_search_map(entry_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE);
+            CREATE TABLE IF NOT EXISTS link_metadata(entry_id TEXT PRIMARY KEY, url TEXT NOT NULL, final_url TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, site TEXT NOT NULL, image_path TEXT NOT NULL, icon_path TEXT NOT NULL, retry_after INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS parts_links ON parts(kind,entry_id);
             ",
         )
         .map_err(|e| e.to_string())?;
@@ -201,7 +208,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, COALESCE(title, ''), created_at, COALESCE(source_name, ''), COALESCE(categories, '')
+                "SELECT id, COALESCE(title, ''), created_at, COALESCE(source_name, ''), COALESCE(categories, ''), COALESCE(source_path, '')
                  FROM entries
                  ORDER BY COALESCE(updated_at, created_at) DESC, id DESC
                  LIMIT ?1",
@@ -221,7 +228,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT e.id, COALESCE(e.title, ''), e.created_at, COALESCE(e.source_name, ''), COALESCE(e.categories, '')
+                "SELECT e.id, COALESCE(e.title, ''), e.created_at, COALESCE(e.source_name, ''), COALESCE(e.categories, ''), COALESCE(e.source_path, '')
                  FROM entry_search s JOIN entries e ON e.id = s.entry_id
                  WHERE entry_search MATCH ?1
                  ORDER BY s.rowid DESC LIMIT ?2",
@@ -274,7 +281,7 @@ impl Store {
             )
         };
         let sql = format!(
-            "SELECT e.id,COALESCE(e.title,''),e.created_at,COALESCE(e.source_name,''),COALESCE(e.categories,'') FROM entries e {join} WHERE {search} AND ({predicate}) ORDER BY {order} LIMIT ?2"
+            "SELECT e.id,COALESCE(e.title,''),e.created_at,COALESCE(e.source_name,''),COALESCE(e.categories,''),COALESCE(e.source_path,'') FROM entries e {join} WHERE {search} AND ({predicate}) ORDER BY {order} LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql).expect("filtered history");
         stmt.query_map(params![fts, limit as i64], row_hit)
@@ -339,6 +346,14 @@ impl Store {
         })
     }
 
+    /// Keep the actual source bundle on new copies and on deduplicated re-copies.
+    pub fn record_text_source(&self, text: &str, name: &str, path: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let _=self.conn.execute("UPDATE entries SET source_name=?1,source_path=?2 WHERE id=(SELECT id FROM entries WHERE content_hash=?3 ORDER BY COALESCE(updated_at,created_at) DESC LIMIT 1)",params![name,path,hex_hash(text.as_bytes())]);
+    }
+
     /// Returns true if this was a new row. A repeat of the latest same text bumps it to the top.
     pub fn insert_text(&mut self, text: &str, source: Option<&str>) -> bool {
         if text.trim().is_empty() || text.len() > 2_000_000 {
@@ -351,7 +366,7 @@ impl Store {
         let id = new_id();
         let now = now_rfc3339();
         let title = display_title(text);
-        let kind = if text.starts_with("http://") || text.starts_with("https://") {
+        let kind = if crate::links::web_url(text).is_some() {
             "link"
         } else {
             "text"
@@ -554,6 +569,18 @@ impl Store {
     }
 }
 
+pub fn save_link(
+    conn: &mut Connection,
+    id: &str,
+    link: &crate::links::Link,
+    retry: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("INSERT INTO link_metadata(entry_id,url,final_url,title,description,site,image_path,icon_path,retry_after) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM entries WHERE id=?1) ON CONFLICT(entry_id) DO UPDATE SET url=excluded.url,final_url=excluded.final_url,title=excluded.title,description=excluded.description,site=excluded.site,image_path=excluded.image_path,icon_path=excluded.icon_path,retry_after=excluded.retry_after",params![id,link.url,link.final_url,link.title,link.description,link.site,link.image_path,link.icon_path,retry])?;
+    refresh_search_entry(&tx, id)?;
+    tx.commit()
+}
+
 fn refresh_search_entry(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     let previous_seq = conn
         .query_row(
@@ -566,7 +593,7 @@ fn refresh_search_entry(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM entry_search_map WHERE entry_id = ?1", [id])?;
     conn.execute(
         "INSERT INTO entry_search(rowid, title, text, entry_id)
-         SELECT ?2, COALESCE(title, ''), COALESCE((SELECT group_concat(text, char(10)) FROM parts WHERE entry_id = e.id AND kind IN ('text', 'link', 'ocr')), ''), id
+         SELECT ?2, COALESCE(title, ''), COALESCE((SELECT group_concat(text, char(10)) FROM parts WHERE entry_id = e.id AND kind IN ('text', 'link', 'ocr')), '') || char(10) || COALESCE((SELECT title || char(10) || description || char(10) || final_url || char(10) || site FROM link_metadata WHERE entry_id=e.id), ''), id
          FROM entries e WHERE id = ?1", params![id, previous_seq],
     )?;
     let seq = conn.last_insert_rowid();
@@ -604,6 +631,7 @@ fn row_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
         title: r.get(1)?,
         created_at: r.get(2)?,
         source: r.get(3)?,
+        source_path: r.get(5)?,
         kind: kind.into(),
     })
 }
@@ -705,6 +733,64 @@ pub fn format_when(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn recopy_keeps_the_actual_source_app_bundle() {
+        let mut f = Fixture::new();
+        f.store.insert_text("A note", Some("TextEdit"));
+        f.store
+            .record_text_source("A note", "TextEdit", "/System/Applications/TextEdit.app");
+        assert_eq!(
+            f.store.recent(1)[0].source_path,
+            "/System/Applications/TextEdit.app"
+        );
+        f.store.insert_text("A note", Some("Beeper"));
+        f.store
+            .record_text_source("A note", "Beeper", "/Applications/Beeper Desktop.app");
+        let hits = f.store.search("note", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "Beeper");
+        assert_eq!(hits[0].source_path, "/Applications/Beeper Desktop.app");
+        assert_eq!(f.store.preview(&hits[0].id).unwrap().text, "A note");
+    }
+
+    #[test]
+    fn link_metadata_is_searchable_without_reordering_or_changing_paste() {
+        let mut f = Fixture::new();
+        let url = "https://short.example/opaque";
+        f.store.insert_text(url, Some("Beeper"));
+        let id = f.store.recent(1)[0].id.clone();
+        f.store.insert_text("A newer clip", None);
+        let before: Vec<_> = f.store.recent(10).into_iter().map(|h| h.id).collect();
+        let link = crate::links::Link {
+            url: url.into(),
+            final_url: "https://cafe.example/blue-bottle".into(),
+            title: "Blue Bottle Coffee".into(),
+            description: "1227 Broadway, New York".into(),
+            site: "Coffee places".into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            save_link(&mut f.store.conn, &id, &link, i64::MAX).unwrap();
+        }
+        for q in ["blue bottle", "Broadway", "cafe.example", "Coffee places"] {
+            assert_eq!(f.store.search(q, 10)[0].id, id);
+        }
+        assert_eq!(f.store.filtered("blue bottle", 10, Some("link")).len(), 1);
+        assert!(f.store.filtered("blue bottle", 10, Some("text")).is_empty());
+        assert_eq!(f.store.preview(&id).unwrap().text, url);
+        assert_eq!(
+            before,
+            f.store
+                .recent(10)
+                .into_iter()
+                .map(|h| h.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(f.store.search("blue bottle", 10).len(), 1);
+        let reopened = Store::open_in(&f.dir).unwrap();
+        assert_eq!(reopened.search("blue bottle", 10).len(), 1);
+    }
+
     struct Fixture {
         store: Store,
         dir: PathBuf,
@@ -747,9 +833,11 @@ mod tests {
         let mut fixture = Fixture::new();
         let file = fixture.store.files.join("2026-01-01_00-00-00.png");
         std::fs::write(&file, b"synthetic file").unwrap();
-        assert!(fixture
-            .store
-            .insert_image_with_file(b"synthetic image", "png", Some(&file), None));
+        assert!(
+            fixture
+                .store
+                .insert_image_with_file(b"synthetic image", "png", Some(&file), None)
+        );
         let hits = fixture.store.recent(10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "2026-01-01_00-00-00.png");
@@ -757,9 +845,12 @@ mod tests {
         assert!(preview.image_path.is_some());
         assert_eq!(preview.file_path.as_deref(), Some(file.as_path()));
         assert_eq!(preview.kind, "image");
-        assert!(!fixture
-            .store
-            .insert_image_with_file(b"synthetic image", "png", Some(&file), None));
+        assert!(!fixture.store.insert_image_with_file(
+            b"synthetic image",
+            "png",
+            Some(&file),
+            None
+        ));
         assert_eq!(fixture.store.recent(10).len(), 1);
     }
 

@@ -47,5 +47,19 @@ with open(path, 'wb') as out:
     }, out)
 PY
 plutil -lint "$plist"
-launchctl bootstrap "$domain" "$plist"
+# launchd can briefly reject a replacement job while finishing its bootout.
+# Retry this one label for a bounded interval, without touching other services.
+python3 - "$domain" "$plist" <<'PY'
+import subprocess
+import sys
+import time
+for attempt in range(40):
+    result = subprocess.run(["launchctl", "bootstrap", *sys.argv[1:]], capture_output=True, text=True)
+    if result.returncode == 0:
+        break
+    if attempt == 39:
+        sys.stderr.write(result.stderr)
+        raise SystemExit(result.returncode)
+    time.sleep(0.1)
+PY
 launchctl print "$domain/$label"

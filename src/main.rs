@@ -1,6 +1,9 @@
 mod clipboard;
+mod app_icons;
+mod link_card;
 mod design;
 mod image_zoom;
+mod links;
 mod ocr;
 mod paste;
 mod selection;

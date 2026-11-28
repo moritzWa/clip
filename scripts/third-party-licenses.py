@@ -32,6 +32,17 @@ for package in sorted(metadata["packages"], key=lambda p: (p["name"], p["version
         if "MIT" not in (package.get("license") or ""):
             raise SystemExit("Unexpected objc2 license declaration")
         notices = [root / "docs/licenses/objc2-MIT.txt"]
+    omitted = {
+        ("mac", "0.1.1"): ("MIT/Apache-2.0", "mac-Apache-2.0.txt"),
+        ("selectors", "0.33.0"): ("MPL-2.0", "selectors-MPL-2.0.txt"),
+    }
+    if not notices and (package["name"], package["version"]) in omitted:
+        # These published packages omit their full license text. Bundle the
+        # declared license plus attribution and an exact unmodified-source link.
+        expected, filename = omitted[(package["name"], package["version"])]
+        if package.get("license") != expected:
+            raise SystemExit("Unexpected license declaration for " + package["name"])
+        notices = [root / "docs/licenses" / filename]
     if not notices:
         raise SystemExit("Missing license notice for " + package["name"])
     destination = output / (package["name"] + "-" + package["version"])

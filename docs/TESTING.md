@@ -26,6 +26,15 @@ muted. No private clipboard database was moved into the VM.
 
 - Vision recognized text in a generated image and search found it.
 - Quick Look rendered a text document with autoplay disabled.
+- A redirected synthetic cafe link produced a native image/title/description
+  card and a favicon. Searching `blue bottle` found its opaque short URL through
+  the metadata index. Right/Escape kept the query. The same card and search
+  still worked after restarting the process with the HTTP fixture server stopped.
+- A real TextEdit copy in the VM recorded its app name and exact bundle path.
+  Text rows used its app icon, while links used their website favicon.
+- A separate, data-only check of a public Maps short link resolved its place
+  title, image and favicon, then found it by `blue bottle` without changing
+  the copied URL. No personal history database was used for this check.
 - Local MP4 video autoplayed muted in the compact preview. Right Arrow kept
   the playback position in the larger view. Space and the play/pause button
   toggled playback, and clicking or dragging the timeline changed position.
@@ -62,10 +71,9 @@ muted. No private clipboard database was moved into the VM.
 - A database regression test puts an image file behind 220 text entries and
   checks that Images finds it both with and without a query. This covers type
   filtering before the result limit rather than filtering only a cached page.
-- Compact-list geometry tests cover 30pt rows and a divider at 360pt in the
-  750pt panel, retaining at least 11 visible rows and a preview wider than 350pt.
-  Titles use 13pt text. A fresh VM visual check was unavailable because the
-  desktop-testing VM was no longer registered.
+- Layout tests cover 30pt rows, a 420pt list and a 1000×650pt default panel,
+  capped to the available screen. Titles use 13pt text. The larger layout was
+  checked visually in the macOS VM, including its small-screen cap.
 - Cmd+, opened the native Settings window from the focused history panel.
   A recorded Cmd+Shift+K binding took effect immediately and appeared after a
   process restart. Duplicate history/image bindings were rejected without a
@@ -83,6 +91,23 @@ current user's actual home directory.
 a generated test pattern and no personal data.
 
 ## Storage-query measurements
+
+After adding link metadata and source-app paths, a fresh debug-build run with
+100,000 synthetic entries and 40 samples per operation measured:
+
+| Operation | p95 |
+| --- | ---: |
+| Recent 80 | 0.33 ms |
+| Rare search | 1.34 ms |
+| Common search | 7.41 ms |
+| No matches | 0.43 ms |
+
+These are warm database timings, not end-to-end UI latency. Network fetches,
+HTML parsing, icon lookup and preview-image decoding run on background workers.
+The `link-metadata-qa` data-only example takes a URL and expected search term;
+run it with `CLIP_VM_TEST=1` and a synthetic HOME, never the real history.
+
+### Earlier baseline
 
 An isolated debug-build run used 100,000 synthetic entries and 40 samples per
 operation. These are warm SQLite query timings, not UI latency or a comparison

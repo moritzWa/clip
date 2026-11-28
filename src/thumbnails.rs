@@ -19,13 +19,17 @@ pub const PIXELS: usize = 64;
 const CAPACITY: usize = 128;
 
 pub fn decode(path: &Path) -> Option<CFRetained<CGImage>> {
+    decode_sized(path, PIXELS)
+}
+
+fn decode_sized(path: &Path, pixels: usize) -> Option<CFRetained<CGImage>> {
     let url = CFURL::from_file_path(path)?;
     let source_options = CFDictionary::from_slices(
         &[unsafe { kCGImageSourceShouldCache }],
         &[CFBoolean::new(false)],
     );
     let source = unsafe { CGImageSource::with_url(&url, Some(source_options.as_opaque())) }?;
-    let size = CFNumber::new_isize(PIXELS as isize);
+    let size = CFNumber::new_isize(pixels as isize);
     let yes = CFBoolean::new(true);
     let values: [&CFType; 4] = [yes, yes, &size, yes];
     let options = CFDictionary::from_slices(
@@ -47,6 +51,7 @@ struct Completed {
 }
 
 pub struct Thumbnails {
+    capacity: usize,
     sender: SyncSender<PathBuf>,
     results: Receiver<Completed>,
     pending: HashSet<PathBuf>,
@@ -56,13 +61,17 @@ pub struct Thumbnails {
 
 impl Thumbnails {
     pub fn new() -> Self {
+        Self::with_size(PIXELS, CAPACITY)
+    }
+
+    pub fn with_size(pixels: usize, capacity: usize) -> Self {
         let (sender, jobs) = mpsc::sync_channel::<PathBuf>(64);
         let (output, results) = mpsc::sync_channel(64);
         std::thread::Builder::new()
             .name("clip-thumbnails".into())
             .spawn(move || {
                 while let Ok(path) = jobs.recv() {
-                    let image = decode(&path);
+                    let image = decode_sized(&path, pixels);
                     if output.send(Completed { path, image }).is_err() {
                         break;
                     }
@@ -70,6 +79,7 @@ impl Thumbnails {
             })
             .expect("thumbnail worker");
         Self {
+            capacity,
             sender,
             results,
             pending: HashSet::new(),
@@ -100,7 +110,7 @@ impl Thumbnails {
             self.age.retain(|key| key != &completed.path);
             self.age.push_back(completed.path.clone());
             self.cache.insert(completed.path, image);
-            while self.cache.len() > CAPACITY {
+            while self.cache.len() > self.capacity {
                 if let Some(old) = self.age.pop_front() {
                     self.cache.remove(&old);
                 }

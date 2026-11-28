@@ -4,7 +4,7 @@
 
 A keyboard-first clipboard history for macOS, built in Rust with native AppKit views. No webview, account, or cloud service.
 
-![Clipglass clipboard history with screenshot thumbnails](docs/media/clipglass-history.png)
+![Clipglass history with link cards, favicons and source-app icons](docs/media/clipglass-history.png)
 
 [Watch the earlier short demo](docs/media/clipglass-demo.mp4). The screenshots show
 the current interface; the video shows an earlier build. All content is synthetic.
@@ -14,12 +14,20 @@ the current interface; the video shows an earlier build. All content is syntheti
 - Keeps local history without an automatic expiry limit.
 - Searches text, links, and text recognized inside screenshots with Apple Vision.
 - Shows screenshot thumbnails, including screenshots copied as image files, selectable text, and native Quick Look document previews.
+- Fetches cached link cards with a title, description and preview image. Search
+  matches that metadata and the resolved URL, including shortened Maps links.
+- Shows website favicons for links and the source-app icon for plain text.
+- Uses a larger, screen-fitting panel with more rows and a wider preview.
 - Opens larger previews with Right Arrow. Pinch to zoom, scroll to pan, or use the Fit and zoom buttons.
 - Autoplays local videos muted. In the larger preview, click Play/Pause or press Space, and click or drag the timeline dot to seek.
 - Marks clips with X and pastes them in copy order, oldest first.
 - Keeps indentation and blank lines when pasting. Only list titles drop leading whitespace.
 
 ## Screenshots
+
+![Finding a short link by its fetched page title](docs/media/clipglass-link-search.png)
+
+The examples below show the earlier compact layout.
 
 | Search text inside screenshots | Preview code without losing indentation |
 | --- | --- |
@@ -35,8 +43,8 @@ the current interface; the video shows an earlier build. All content is syntheti
 
 Requires **macOS 26 or later** and an **Apple Silicon Mac** (M1 or newer).
 No Rust, developer tools, account or subscription is needed for the download.
-The v0.1.0 download predates the video playback controls described above.
-Build from source to use those controls until the next release.
+The v0.1.0 download predates the video controls, link cards and larger layout.
+Build from source to use those features until the next release.
 
 1. Download and unzip the archive.
 2. Drag **Clipglass.app** into **Applications**, then open it.
@@ -112,11 +120,23 @@ Marked clips stay selected across searches and filters. Adjacent text and link c
 
 ## Local data and privacy
 
-History is stored in `~/Library/Application Support/Clip/`. Text lives in SQLite; images are separate files. Screenshot OCR runs on your Mac. Thumbnails are decoded on a background worker and cached only in memory.
+History is stored in `~/Library/Application Support/Clip/`. Text and link metadata
+live in SQLite; images are separate files. Screenshot OCR runs on your Mac.
+Preview images, favicons and app icons are cached in `link-cache/` with a 128 MB
+disk budget. Decoded thumbnails and preview images use bounded memory caches.
 
 **History is not encrypted. Password-manager exclusions are incomplete.** Tokens, passwords, or other sensitive content copied from a browser or terminal can be saved in history. Do not treat this development build as a secret store.
 
-The app has no application network client, account, sync, or analytics service. Document previews use macOS Quick Look and installed preview extensions.
+Link previews fetch public HTTP(S) pages and their metadata images without
+browser cookies, credentials, JavaScript or a webview. If a page icon fails,
+Google's favicon service receives the hostname only, not the clipboard URL.
+Private/local network targets are not fetched. Existing links are filled in
+on a background worker, with the selected link prioritized. Successful metadata
+is kept for 30 days; failed requests wait a day before retrying. Cached previews
+and metadata search work offline. Pasting always uses the original copied URL.
+
+The app has no account, sync or analytics service. Document previews use macOS
+Quick Look and installed preview extensions.
 
 ## Current limits
 
@@ -124,7 +144,12 @@ The app has no application network client, account, sync, or analytics service. 
 - Browsing uses a cached recent list; paging is not implemented.
 - Type filters search the database before limiting results. Images includes
   image files as well as copied image payloads.
-- Capture, search, and large-file writes can still block the main thread. OCR and thumbnail decoding run off the main thread.
+- Capture, SQLite search, and large-file writes can still block the main thread.
+  Link requests, HTML parsing, preview decoding and app-icon lookup run on
+  background workers.
+- Some sites hide metadata behind sign-in or JavaScript, or reject preview
+  requests. Those links retain their URL and a generic fallback. An uninstalled
+  or unrecognized source app also gets a generic icon.
 - Mixed/media batches use a 250 ms gap. The destination must accept each type and process pastes within that interval.
 - An in-app permissions screen and automatic app updates are not implemented.
   Download a newer release and replace the app to update; local history remains.
