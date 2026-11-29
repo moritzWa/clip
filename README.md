@@ -28,7 +28,7 @@ the current interface; the video shows an earlier build. All content is syntheti
 
 ![Finding a short link by its fetched page title](docs/media/clipglass-link-search.png)
 
-The examples below show the earlier compact layout.
+The screenshots below use the current larger layout and generated clips.
 
 | Search text inside screenshots | Preview code without losing indentation |
 | --- | --- |
