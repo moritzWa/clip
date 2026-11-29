@@ -21,7 +21,8 @@ the current interface; the video shows an earlier build. All content is syntheti
 - Opens larger previews with Right Arrow. Pinch to zoom, scroll to pan, or use the Fit and zoom buttons.
 - Autoplays local videos muted. In the larger preview, click Play/Pause or press Space, and click or drag the timeline dot to seek.
 - Marks clips with X and pastes them in copy order, oldest first.
-- Keeps indentation and blank lines when pasting. Only list titles drop leading whitespace.
+- Flattens line breaks and whitespace in list previews so multiline clips are
+  recognizable. Full previews and pasted text keep their original formatting.
 
 ## Screenshots
 

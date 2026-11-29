@@ -67,6 +67,17 @@ impl Store {
     }
 
     pub fn list_title(&self, hit: &Hit) -> String {
+        // Old clips may have stored only their first line as a title. Read a
+        // bounded prefix for visible text rows, without rewriting the payload.
+        if hit.kind == "text" {
+            let text = self.conn.prepare_cached(
+                "SELECT substr(text,1,4096) FROM parts WHERE entry_id=?1 AND kind='text' AND text<>'' ORDER BY rowid LIMIT 1",
+            ).ok().and_then(|mut stmt| stmt.query_row([&hit.id], |r| r.get::<_, String>(0)).ok());
+            if let Some(text) = text {
+                let title = display_title(&text);
+                if !title.is_empty() { return title; }
+            }
+        }
         let title = display_title(&hit.title);
         if !title.is_empty() {
             return title;
@@ -605,12 +616,9 @@ fn refresh_search_entry(conn: &Connection, id: &str) -> rusqlite::Result<()> {
 }
 
 fn display_title(text: &str) -> String {
-    text.trim_start()
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .chars()
+    text.split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
         .take(180)
         .collect()
 }
@@ -1020,7 +1028,7 @@ mod tests {
         let text = " \t\n\r\n\u{2003}    first real line  \n    keep indentation\n\n";
         fixture.store.insert_text(text, None);
         let hit = fixture.store.recent(1).remove(0);
-        assert_eq!(hit.title, "first real line");
+        assert_eq!(hit.title, "first real line keep indentation");
         assert_eq!(fixture.store.preview(&hit.id).unwrap().text, text);
         // Old imported entries may already have an empty/whitespace title.
         fixture
@@ -1029,11 +1037,28 @@ mod tests {
             .execute("UPDATE entries SET title=' \t\n' WHERE id=?1", [&hit.id])
             .unwrap();
         let imported = fixture.store.recent(1).remove(0);
-        assert_eq!(fixture.store.list_title(&imported), "first real line");
+        assert_eq!(fixture.store.list_title(&imported), "first real line keep indentation");
         assert_eq!(fixture.store.preview(&hit.id).unwrap().text, text);
-        assert_eq!(display_title("\t  code\nsecond line"), "code");
+        assert_eq!(display_title("\t  code\nsecond line"), "code second line");
         assert_eq!(display_title("\n\t "), "");
         assert_eq!(display_title(&"ü".repeat(300)).chars().count(), 180);
+    }
+
+    #[test]
+    fn existing_template_titles_include_later_lines_but_paste_stays_verbatim() {
+        let mut fixture = Fixture::new();
+        let text = "- looking forward today\r\n    -\n- grateful for\n    -\n- what was good\n    -\n- what was bad\n    -";
+        fixture.store.insert_text(text, None);
+        let hit = fixture.store.recent(1).remove(0);
+        fixture.store.conn.execute(
+            "UPDATE entries SET title='- looking forward today' WHERE id=?1", [&hit.id],
+        ).unwrap();
+        let old = fixture.store.recent(1).remove(0);
+        assert_eq!(fixture.store.list_title(&old), "- looking forward today - - grateful for - - what was good - - what was bad -");
+        assert_eq!(fixture.store.preview(&old.id).unwrap().text, text);
+        let selected = fixture.store.selected_previews(&[old.id.clone()].into_iter().collect()).unwrap();
+        assert_eq!(selected[0].text, text);
+        assert_eq!(fixture.store.search("grateful", 10)[0].id, old.id);
     }
 
     #[test]

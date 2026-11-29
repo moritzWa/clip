@@ -56,7 +56,10 @@ muted. No private clipboard database was moved into the VM.
   A synthetic image copied as a file showed its thumbnail in the native list.
   A store regression test covers PNG, JPEG, HEIC, and non-image file paths, and
   checks that file previews retain their native file-paste type.
-- Old blank list titles displayed the first nonblank line. A paste receiver
+- List previews flatten whitespace across lines, including old clips whose
+  stored title contains only the first line. A template regression verifies
+  that later prompts appear while the stored and batch-pasted text stay verbatim.
+  A paste receiver
   confirmed that the original spaces, newlines, and indentation remained intact.
 - The packaged app launched hidden and launchd restarted it after termination.
 - Closing a `blabla` search with the global hotkey and reopening showed an empty
