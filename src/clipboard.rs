@@ -29,6 +29,8 @@ pub struct Capture {
     expects_image: bool,
     pub source: Option<String>,
     pub source_path: Option<String>,
+    pub browser_context: Option<crate::browser_source::Context>,
+    pub captured_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -55,6 +57,7 @@ impl Capture {
             *self = Self {
                 change: Some(change),
                 source,
+                captured_at: Some(std::time::Instant::now()),
                 ..Self::default()
             };
         }

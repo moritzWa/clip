@@ -17,6 +17,8 @@ the current interface; the video shows an earlier build. All content is syntheti
 - Fetches cached link cards with a title, description and preview image. Search
   matches that metadata and the resolved URL, including shortened Maps links.
 - Shows website favicons for links and the source-app icon for plain text.
+- Saves the active Chrome page URL and title alongside copied text. Both are
+  searchable and selectable in the details. Capture runs in a background worker.
 - Uses a larger, screen-fitting panel with more rows and a wider preview.
 - Opens larger previews with Right Arrow. Pinch to zoom, scroll to pan, or use the Fit and zoom buttons.
 - Autoplays local videos muted. In the larger preview, click Play/Pause or press Space, and click or drag the timeline dot to seek.
@@ -27,6 +29,8 @@ the current interface; the video shows an earlier build. All content is syntheti
 ## Screenshots
 
 ![Finding a short link by its fetched page title](docs/media/clipglass-link-search.png)
+
+![Finding copied text by its Chrome source-page title, with the page URL in details](docs/media/clipglass-source-page.png)
 
 The screenshots below use the current larger layout and generated clips.
 
@@ -45,7 +49,7 @@ The screenshots below use the current larger layout and generated clips.
 Requires **macOS 26 or later** and an **Apple Silicon Mac** (M1 or newer).
 No Rust, developer tools, account or subscription is needed for the download.
 The v0.1.0 download predates the video controls, link cards and larger layout.
-Build from source to use those features until the next release.
+Build from source to use those features and Chrome source capture until the next release.
 
 1. Download and unzip the archive.
 2. Drag **Clipglass.app** into **Applications**, then open it.
@@ -60,6 +64,21 @@ add Clipglass in **System Settings → General → Login Items**.
 Your history stays on your Mac. It is not encrypted; read the privacy notes below
 before copying sensitive material. The app does not import another clipboard
 manager's history automatically.
+
+### Chrome source pages (source builds)
+
+On your next text copy from Chrome, macOS may ask to let Clipglass control Chrome.
+Allow it to save the source URL and title. If the prompt took a while, copy the
+text again. Denying access does not stop normal clipboard history. You can change
+access in **System Settings → Privacy & Security → Automation**.
+
+Turn capture off in Clipglass Settings with **Capture source URLs from Chrome**.
+Existing saved URLs remain. Capture supports Chrome, Chrome Beta and Chrome Canary,
+skips incognito windows and non-web URLs, and reads no JavaScript or page contents.
+It is best-effort: late reads and observed tab changes are discarded, but a tab
+switch immediately around copying can still race. Re-copying identical text
+replaces its source metadata rather than keeping the earlier page. Saved source
+URLs and titles stay in the local history; Clipglass does not fetch those pages.
 
 ## Build from source
 

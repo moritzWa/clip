@@ -1,4 +1,5 @@
 mod clipboard;
+mod browser_source;
 mod app_icons;
 mod link_card;
 mod design;

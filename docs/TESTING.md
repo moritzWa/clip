@@ -9,7 +9,10 @@ cargo test --locked
 The suite covers whitespace preservation, readable list titles for old imports,
 deduplication, transaction rollback, OCR indexing, safe FTS queries, copy-order
 selection, zoom geometry, video-file detection, and scrubber bounds. The
-100,000-entry benchmark is ignored by default.
+100,000-entry benchmark is ignored by default. Source-page regressions cover
+searchable URL/title metadata, unchanged payload and ordering, stale copy-token
+rejection and source removal after a non-browser re-copy. Native reader tests
+cover expiry, exact browser allowlisting, URL validation and Apple Event ABI.
 
 Native capture regressions use unique pasteboards, never the general clipboard.
 The native pasteboard tests share a lock to prevent concurrent AppKit calls
@@ -23,6 +26,16 @@ only the native file representation, not an extra text entry.
 
 Native UI checks ran in an isolated macOS 26 VM with synthetic history and audio
 muted. No private clipboard database was moved into the VM.
+
+Chrome source capture was checked with a real Chrome copy from a local synthetic
+page. Its URL and title appeared in details, survived an app restart, and found
+the clip through a title-only search. Re-copying the same sentence after a
+same-tab navigation replaced the origin without changing the sentence. Denied
+Automation access and an incognito copy still saved the text but left its origin
+empty. These checks used the final reader, with no JavaScript-based URL capture.
+Chrome must be launched through Launch Services for a verifiable launch date;
+direct launchd test launches are intentionally skipped rather than weakening
+the PID-reuse guard.
 
 - Vision recognized text in a generated image and search found it.
 - Quick Look rendered a text document with autoplay disabled.

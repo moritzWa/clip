@@ -31,6 +31,8 @@ mod tests {
             image_path: None,
             file_path: None,
             source: String::new(),
+            source_url: String::new(),
+            source_title: String::new(),
             created_at: String::new(),
             kind: "text".into(),
             bytes: None,

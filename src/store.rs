@@ -21,6 +21,8 @@ pub struct Preview {
     pub image_path: Option<PathBuf>,
     pub file_path: Option<PathBuf>,
     pub source: String,
+    pub source_url: String,
+    pub source_title: String,
     pub created_at: String,
     pub kind: String,
     pub bytes: Option<u64>,
@@ -75,7 +77,9 @@ impl Store {
             ).ok().and_then(|mut stmt| stmt.query_row([&hit.id], |r| r.get::<_, String>(0)).ok());
             if let Some(text) = text {
                 let title = display_title(&text);
-                if !title.is_empty() { return title; }
+                if !title.is_empty() {
+                    return title;
+                }
             }
         }
         let title = display_title(&hit.title);
@@ -185,6 +189,7 @@ impl Store {
             CREATE VIRTUAL TABLE IF NOT EXISTS parts_fts USING fts5(text, entry_id UNINDEXED, tokenize='unicode61');
             CREATE VIRTUAL TABLE IF NOT EXISTS entry_search USING fts5(title, text, entry_id UNINDEXED, tokenize='unicode61', prefix='2 3');
             CREATE TABLE IF NOT EXISTS entry_search_map(entry_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE);
+            CREATE TABLE IF NOT EXISTS entry_origin(entry_id TEXT PRIMARY KEY, copy_token TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS link_metadata(entry_id TEXT PRIMARY KEY, url TEXT NOT NULL, final_url TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, site TEXT NOT NULL, image_path TEXT NOT NULL, icon_path TEXT NOT NULL, retry_after INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS parts_links ON parts(kind,entry_id);
             ",
@@ -301,12 +306,12 @@ impl Store {
     }
 
     pub fn preview(&self, id: &str) -> Option<Preview> {
-        let (source, created_at, categories): (String, String, String) = self
+        let (source, created_at, categories, source_url, source_title): (String, String, String, String, String) = self
             .conn
             .query_row(
-                "SELECT COALESCE(source_name, ''), created_at, COALESCE(categories, '') FROM entries WHERE id = ?1",
+                "SELECT COALESCE(e.source_name, ''), e.created_at, COALESCE(e.categories, ''), COALESCE(o.url, ''), COALESCE(o.title, '') FROM entries e LEFT JOIN entry_origin o ON o.entry_id=e.id WHERE e.id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .ok()?;
         let mut stmt = self
@@ -351,6 +356,8 @@ impl Store {
             image_path,
             file_path,
             source,
+            source_url,
+            source_title,
             created_at,
             kind: kind.into(),
             bytes,
@@ -358,11 +365,63 @@ impl Store {
     }
 
     /// Keep the actual source bundle on new copies and on deduplicated re-copies.
-    pub fn record_text_source(&self, text: &str, name: &str, path: &str) {
-        if name.is_empty() {
-            return;
+    pub fn record_text_source(
+        &self,
+        text: &str,
+        name: &str,
+        path: &str,
+    ) -> Option<(String, String)> {
+        if text.len() > 2_000_000 || text.trim().is_empty() {
+            return None;
         }
-        let _=self.conn.execute("UPDATE entries SET source_name=?1,source_path=?2 WHERE id=(SELECT id FROM entries WHERE content_hash=?3 ORDER BY COALESCE(updated_at,created_at) DESC LIMIT 1)",params![name,path,hex_hash(text.as_bytes())]);
+        let tx = self.conn.unchecked_transaction().ok()?;
+        let id:String=tx.query_row("SELECT id FROM entries WHERE content_hash=?1 ORDER BY COALESCE(updated_at,created_at) DESC LIMIT 1",[hex_hash(text.as_bytes())],|r|r.get(0)).ok()?;
+        if !name.is_empty() {
+            tx.execute(
+                "UPDATE entries SET source_name=?1,source_path=?2 WHERE id=?3",
+                params![name, path, id],
+            )
+            .ok()?;
+        }
+        let token = new_id();
+        let had_origin: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM entry_origin WHERE entry_id=?1 AND url<>'')",
+                [&id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        tx.execute("INSERT INTO entry_origin(entry_id,copy_token,url,title) VALUES(?1,?2,'','') ON CONFLICT(entry_id) DO UPDATE SET copy_token=excluded.copy_token,url='',title=''",params![id,token]).ok()?;
+        if had_origin {
+            refresh_search_entry(&tx, &id).ok()?;
+        }
+        tx.commit().ok()?;
+        Some((id, token))
+    }
+
+    /// An old browser read can never attach to a newer copy of the same text.
+    pub fn finish_origin(
+        &self,
+        id: &str,
+        token: &str,
+        url: &str,
+        title: &str,
+    ) -> rusqlite::Result<bool> {
+        if crate::links::web_url(url).is_none() || url.len() > 8192 {
+            return Ok(false);
+        }
+        let title: String = title.chars().take(500).collect();
+        let tx = self.conn.unchecked_transaction()?;
+        let count = tx.execute(
+            "UPDATE entry_origin SET url=?3,title=?4 WHERE entry_id=?1 AND copy_token=?2",
+            params![id, token, url, title],
+        )?;
+        if count == 0 {
+            return Ok(false);
+        }
+        refresh_search_entry(&tx, id)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Returns true if this was a new row. A repeat of the latest same text bumps it to the top.
@@ -604,7 +663,7 @@ fn refresh_search_entry(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM entry_search_map WHERE entry_id = ?1", [id])?;
     conn.execute(
         "INSERT INTO entry_search(rowid, title, text, entry_id)
-         SELECT ?2, COALESCE(title, ''), COALESCE((SELECT group_concat(text, char(10)) FROM parts WHERE entry_id = e.id AND kind IN ('text', 'link', 'ocr')), '') || char(10) || COALESCE((SELECT title || char(10) || description || char(10) || final_url || char(10) || site FROM link_metadata WHERE entry_id=e.id), ''), id
+         SELECT ?2, COALESCE(title, ''), COALESCE((SELECT group_concat(text, char(10)) FROM parts WHERE entry_id = e.id AND kind IN ('text', 'link', 'ocr')), '') || char(10) || COALESCE((SELECT title || char(10) || description || char(10) || final_url || char(10) || site FROM link_metadata WHERE entry_id=e.id), '') || char(10) || COALESCE((SELECT url || char(10) || title FROM entry_origin WHERE entry_id=e.id), ''), id
          FROM entries e WHERE id = ?1", params![id, previous_seq],
     )?;
     let seq = conn.last_insert_rowid();
@@ -740,6 +799,71 @@ pub fn format_when(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_urls_are_searchable_and_late_results_cannot_cross_copies() {
+        let mut f = Fixture::new();
+        let text = "A copied sentence";
+        f.store.insert_text(text, Some("Google Chrome"));
+        let (id, a) = f
+            .store
+            .record_text_source(text, "Google Chrome", "/Applications/Google Chrome.app")
+            .unwrap();
+        let order: Vec<_> = f.store.recent(10).iter().map(|h| h.id.clone()).collect();
+        assert!(
+            f.store
+                .finish_origin(&id, &a, "https://docs.example/first", "First source tab")
+                .unwrap()
+        );
+        assert_eq!(f.store.search("docs.example", 10)[0].id, id);
+        assert_eq!(f.store.search("First source", 10)[0].id, id);
+        assert_eq!(
+            order,
+            f.store
+                .recent(10)
+                .iter()
+                .map(|h| h.id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(f.store.preview(&id).unwrap().text, text);
+        f.store.insert_text(text, Some("Google Chrome"));
+        let (_, b) = f
+            .store
+            .record_text_source(text, "Google Chrome", "/Applications/Google Chrome.app")
+            .unwrap();
+        assert!(f.store.preview(&id).unwrap().source_url.is_empty());
+        assert!(
+            !f.store
+                .finish_origin(&id, &a, "https://wrong.example/old", "Stale tab")
+                .unwrap()
+        );
+        assert!(f.store.search("First source", 10).is_empty());
+        assert!(
+            f.store
+                .finish_origin(&id, &b, "https://docs.example/second", "Second source tab")
+                .unwrap()
+        );
+        assert_eq!(
+            f.store.preview(&id).unwrap().source_title,
+            "Second source tab"
+        );
+        f.store.insert_text(text, Some("Beeper"));
+        let _ = f
+            .store
+            .record_text_source(text, "Beeper", "/Applications/Beeper Desktop.app");
+        assert!(
+            !f.store
+                .finish_origin(&id, &b, "https://wrong.example/late", "Late tab")
+                .unwrap()
+        );
+        assert!(f.store.preview(&id).unwrap().source_url.is_empty());
+        assert!(f.store.search("Second source", 10).is_empty());
+        assert!(
+            !f.store
+                .finish_origin(&id, &b, "file:///private/note", "Unsafe")
+                .unwrap()
+        );
+    }
 
     #[test]
     fn recopy_keeps_the_actual_source_app_bundle() {
@@ -1037,7 +1161,10 @@ mod tests {
             .execute("UPDATE entries SET title=' \t\n' WHERE id=?1", [&hit.id])
             .unwrap();
         let imported = fixture.store.recent(1).remove(0);
-        assert_eq!(fixture.store.list_title(&imported), "first real line keep indentation");
+        assert_eq!(
+            fixture.store.list_title(&imported),
+            "first real line keep indentation"
+        );
         assert_eq!(fixture.store.preview(&hit.id).unwrap().text, text);
         assert_eq!(display_title("\t  code\nsecond line"), "code second line");
         assert_eq!(display_title("\n\t "), "");
@@ -1050,13 +1177,24 @@ mod tests {
         let text = "- looking forward today\r\n    -\n- grateful for\n    -\n- what was good\n    -\n- what was bad\n    -";
         fixture.store.insert_text(text, None);
         let hit = fixture.store.recent(1).remove(0);
-        fixture.store.conn.execute(
-            "UPDATE entries SET title='- looking forward today' WHERE id=?1", [&hit.id],
-        ).unwrap();
+        fixture
+            .store
+            .conn
+            .execute(
+                "UPDATE entries SET title='- looking forward today' WHERE id=?1",
+                [&hit.id],
+            )
+            .unwrap();
         let old = fixture.store.recent(1).remove(0);
-        assert_eq!(fixture.store.list_title(&old), "- looking forward today - - grateful for - - what was good - - what was bad -");
+        assert_eq!(
+            fixture.store.list_title(&old),
+            "- looking forward today - - grateful for - - what was good - - what was bad -"
+        );
         assert_eq!(fixture.store.preview(&old.id).unwrap().text, text);
-        let selected = fixture.store.selected_previews(&[old.id.clone()].into_iter().collect()).unwrap();
+        let selected = fixture
+            .store
+            .selected_previews(&[old.id.clone()].into_iter().collect())
+            .unwrap();
         assert_eq!(selected[0].text, text);
         assert_eq!(fixture.store.search("grateful", 10)[0].id, old.id);
     }

@@ -30,6 +30,7 @@ with open(sys.argv[1], "wb") as out:
         "LSMinimumSystemVersion": "26.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
+        "NSAppleEventsUsageDescription": "Clipglass reads the URL and title of the active Chrome tab when you copy text, so you can find its source later.",
     }, out)
 PY
 # A Developer ID gives local updates a stable designated requirement, so
@@ -38,9 +39,9 @@ PY
 identity=${CLIP_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application:/ {print $2; exit}')}
 identity=${identity:--}
 if [ "$identity" = "-" ]; then
-    codesign --force --sign - "$app"
+    codesign --force --entitlements "$root/scripts/automation.entitlements.plist" --sign - "$app"
 else
-    codesign --force --options runtime --timestamp --sign "$identity" "$app"
+    codesign --force --options runtime --entitlements "$root/scripts/automation.entitlements.plist" --timestamp --sign "$identity" "$app"
 fi
 codesign --verify --strict "$app"
 echo "$app"

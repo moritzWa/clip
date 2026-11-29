@@ -40,6 +40,12 @@ define_class!(
             NSUserDefaults::standardUserDefaults().setBool_forKey(visible, ns_string!("ShowMenuBarIcon"));
             self.ivars().menu_item.setVisible(visible);
         }
+        #[unsafe(method(toggleBrowserCapture:))]
+        fn toggle_browser_capture(&self, button: &NSButton) {
+            let enabled = button.state() == NSControlStateValueOn;
+            NSUserDefaults::standardUserDefaults().setBool_forKey(enabled, ns_string!("CaptureBrowserSourceURLs"));
+            self.set_status(if enabled { "On the next Chrome copy, allow Automation access if macOS asks." } else { "Source-page capture is off. Existing saved URLs are kept." });
+        }
         #[unsafe(method(recordHistory:))]
         fn record_history(&self,_:&NSButton) {self.start_recording(0);}
         #[unsafe(method(recordImages:))]
@@ -154,9 +160,28 @@ impl SettingsWindow {
         } else {
             NSControlStateValueOff
         });
-        menu_toggle.setFrame(rect(28., 115., 260., 24.));
+        menu_toggle.setFrame(rect(28., 125., 260., 24.));
         content.addSubview(&menu_toggle);
-        let status = label("", 12., rect(28., 59., 484., 39.), mtm);
+        let browser_toggle = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                ns_string!("Capture source URLs from Chrome"),
+                Some(&window),
+                Some(objc2::sel!(toggleBrowserCapture:)),
+                mtm,
+            )
+        };
+        browser_toggle.setButtonType(NSButtonType::Switch);
+        browser_toggle.setState(if browser_capture_enabled() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        browser_toggle.setFrame(rect(28., 96., 400., 24.));
+        browser_toggle.setToolTip(Some(ns_string!("Requires macOS Automation permission for Chrome. URL and title only; no JavaScript or page contents.")));
+        content.addSubview(&browser_toggle);
+        let status = label("", 12., rect(28., 54., 484., 30.), mtm);
+        status.setMaximumNumberOfLines(2);
+        status.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         content.addSubview(&status);
         *window.ivars().status.borrow_mut() = Some(status);
         let defaults = unsafe {
@@ -287,6 +312,12 @@ impl SettingsWindow {
 pub fn menu_bar_icon_visible() -> bool {
     let defaults = NSUserDefaults::standardUserDefaults();
     let key = ns_string!("ShowMenuBarIcon");
+    defaults.objectForKey(key).is_none() || defaults.boolForKey(key)
+}
+
+pub fn browser_capture_enabled() -> bool {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = ns_string!("CaptureBrowserSourceURLs");
     defaults.objectForKey(key).is_none() || defaults.boolForKey(key)
 }
 

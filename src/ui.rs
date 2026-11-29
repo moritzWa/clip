@@ -37,6 +37,8 @@ struct Ivars {
     thumbnails: RefCell<crate::thumbnails::Thumbnails>,
     link_images: RefCell<crate::thumbnails::Thumbnails>,
     links: crate::links::Worker,
+    browser_source: crate::browser_source::Worker,
+    has_origin: Cell<bool>,
     link_card: RefCell<Option<crate::link_card::LinkCard>>,
     app_icons: RefCell<crate::app_icons::AppIcons>,
     marked: RefCell<HashSet<String>>,
@@ -193,6 +195,7 @@ define_class!(
             self.poll_ocr();
             self.poll_thumbnails();
             self.poll_links();
+            self.poll_browser_source();
             self.update_list_fade();
             if self.isVisible() {
                 if let Some(video) = self.ivars().video.borrow().as_ref() { video.update(); }
@@ -235,6 +238,8 @@ impl ClipPanel {
             thumbnails: RefCell::new(crate::thumbnails::Thumbnails::new()),
             link_images: RefCell::new(crate::thumbnails::Thumbnails::with_size(1000, 6)),
             links: crate::links::Worker::new(store::data_dir()),
+            browser_source: crate::browser_source::Worker::new(),
+            has_origin: Cell::new(false),
             link_card: RefCell::new(None),
             app_icons: RefCell::new(crate::app_icons::AppIcons::new(store::data_dir().join("link-cache"))),
             marked: RefCell::new(HashSet::new()),
@@ -461,7 +466,7 @@ impl ClipPanel {
         content.addSubview(&meta);
 
         let mut info = Vec::new();
-        for index in 0..5 {
+        for index in 0..7 {
             let row = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 10.0, 28.0));
             if index % 2 == 0 {
                 design::rounded(
@@ -474,6 +479,7 @@ impl ClipPanel {
             key.setTextColor(Some(&objc2_app_kit::NSColor::secondaryLabelColor()));
             let value = design::label("", 12.0, mtm);
             value.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            value.setSelectable(true);
             row.addSubview(&key);
             row.addSubview(&value);
             content.addSubview(&row);
@@ -506,6 +512,7 @@ impl ClipPanel {
         let w = bounds.size.width;
         let h = bounds.size.height;
         let expanded = self.ivars().previewing.get();
+        let info_count = if self.ivars().has_origin.get() { 7usize } else { 5usize };
         let zooming_image = expanded && self.ivars().preview_kind.get() == 1;
         if let Some(zoom) = self.ivars().image_zoom.borrow().as_ref() {
             zoom.setHidden(!zooming_image);
@@ -541,8 +548,8 @@ impl ClipPanel {
         if let Some(meta) = self.ivars().meta.borrow().as_ref() {
             meta.setHidden(expanded || !has_selection);
         }
-        for (row, _, _) in self.ivars().info.borrow().iter() {
-            row.setHidden(expanded || !has_selection);
+        for (i, (row, _, _)) in self.ivars().info.borrow().iter().enumerate() {
+            row.setHidden(expanded || !has_selection || i >= info_count);
         }
         if let Some(text) = self.ivars().text_scroll.borrow().as_ref() {
             text.setHidden(
@@ -551,7 +558,7 @@ impl ClipPanel {
             );
         }
         let pad = 16.0;
-        let meta_h = 164.0;
+        let meta_h = 24.0 + info_count as f64 * 28.0;
         let list_w = design::LIST_WIDTH;
         if let Some(filter) = self.ivars().filter.borrow().as_ref() {
             filter.setFrame(rect(w - 130.0, h - 43.0, 114.0, 28.0));
@@ -580,14 +587,14 @@ impl ClipPanel {
         let preview_w = (w - preview_x - pad).max(40.0);
         if let Some(meta) = self.ivars().meta.borrow().as_ref() {
             meta.setFrame(NSRect::new(
-                NSPoint::new(preview_x, design::FOOTER + 146.0),
+                NSPoint::new(preview_x, design::FOOTER + meta_h - 18.0),
                 NSSize::new(preview_w, 18.0),
             ));
         }
         for (i, (row, key, value)) in self.ivars().info.borrow().iter().enumerate() {
             row.setFrame(rect(
                 preview_x,
-                design::FOOTER + (4 - i) as f64 * 28.0,
+                design::FOOTER + info_count.saturating_sub(i + 1) as f64 * 28.0,
                 preview_w,
                 28.0,
             ));
@@ -890,6 +897,21 @@ impl ClipPanel {
         }
     }
 
+    fn poll_browser_source(&self) {
+        let mut updated = false;
+        while let Ok(result) = self.ivars().browser_source.results.try_recv() {
+            if !crate::settings::browser_capture_enabled()
+                || result.captured_at.elapsed() > Duration::from_millis(1500)
+                || NSPasteboard::generalPasteboard().changeCount() != result.change { continue; }
+            match self.ivars().store.borrow().finish_origin(&result.entry_id, &result.token, &result.url, &result.title) {
+                Ok(true) => updated = true,
+                Ok(false) => (),
+                Err(error) => eprintln!("clip: could not save source-page metadata: {error}"),
+            }
+        }
+        if updated && self.isVisible() { self.reload_results(true); }
+    }
+
     fn poll_links(&self) {
         let mut changed = false;
         while self.ivars().links.results.try_recv().is_ok() { changed = true; }
@@ -955,6 +977,7 @@ impl ClipPanel {
             .get(row as usize)
             .map(|h| h.id.clone());
         let Some(id) = id else {
+            self.ivars().has_origin.set(false);
             if let Some(video) = self.ivars().video.borrow().as_ref() { video.load(None, false); }
             if let Some(text) = self.ivars().text.borrow().as_ref() {
                 text.setString(ns_string!("No matching entries"));
@@ -990,6 +1013,7 @@ impl ClipPanel {
         for (row, _, _) in self.ivars().info.borrow().iter() {
             row.setHidden(false);
         }
+        self.ivars().has_origin.set(!preview.source_url.is_empty());
         let link = if preview.kind == "link" { self.ivars().store.borrow().link(&id) } else { None };
         if let Some(link) = link.as_ref() {
             self.ivars().links.prioritize(&id, &link.url);
@@ -1053,8 +1077,12 @@ impl ClipPanel {
                 image.setHidden(true);
             }
         }
-        let values = [
-            ("Source", preview.source.clone()),
+        let mut values = vec![("Source", preview.source.clone())];
+        if !preview.source_url.is_empty() {
+            values.push(("Page", preview.source_title.clone()));
+            values.push(("Page URL", preview.source_url.clone()));
+        }
+        values.extend([
             ("Type", preview.kind.clone()),
             ("Copied", store::format_when(&preview.created_at)),
             ("Characters", preview.text.chars().count().to_string()),
@@ -1065,10 +1093,11 @@ impl ClipPanel {
                     .map(|n| format!("{n} bytes"))
                     .unwrap_or_else(|| format!("{} bytes", preview.text.len())),
             ),
-        ];
+        ]);
         for ((_, key, value), (name, data)) in self.ivars().info.borrow().iter().zip(values) {
             key.setStringValue(&NSString::from_str(name));
             value.setStringValue(&NSString::from_str(&data));
+            value.setToolTip(Some(&NSString::from_str(&data)));
         }
     }
 
@@ -1374,7 +1403,7 @@ impl ClipPanel {
         if count == self.ivars().ignore_change.get() {
             return;
         }
-        let (source, bundle, app_path) = front_app();
+        let (source, bundle, app_path, browser_context) = front_app();
         if matches!(
             bundle.as_str(),
             "com.apple.keychainaccess" | "com.apple.Passwords" | "com.apple.passwordmanager"
@@ -1391,6 +1420,7 @@ impl ClipPanel {
             return;
         }
         if capture.source_path.is_none() && capture.source == source { capture.source_path = app_path; }
+        if capture.browser_context.is_none() && capture.source == source { capture.browser_context = browser_context; }
         let payload = capture.read(&pb);
         // A provider can replace the clipboard while rendering promised data.
         if pb.changeCount() != count {
@@ -1398,6 +1428,8 @@ impl ClipPanel {
         }
         let source = capture.source.clone();
         let source_path = capture.source_path.clone().unwrap_or_default();
+        let browser_context = capture.browser_context.clone();
+        let captured_at = capture.captured_at;
         drop(capture);
         let mut captured = false;
         if let Some(text) = payload.text {
@@ -1405,7 +1437,12 @@ impl ClipPanel {
                 .store
                 .borrow_mut()
                 .insert_text(&text, source.as_deref());
-            self.ivars().store.borrow().record_text_source(&text, source.as_deref().unwrap_or(""), &source_path);
+            let identity = self.ivars().store.borrow().record_text_source(&text, source.as_deref().unwrap_or(""), &source_path);
+            if crate::settings::browser_capture_enabled() {
+                if let (Some((entry_id, token)), Some(context), Some(captured_at)) = (identity, browser_context, captured_at) {
+                    self.ivars().browser_source.submit(crate::browser_source::Job { entry_id, token, change: count, context, captured_at });
+                }
+            }
             captured = true;
         }
         let file_path = payload
@@ -1522,9 +1559,9 @@ impl ClipPanel {
     }
 }
 
-fn front_app() -> (String, String, Option<String>) {
+fn front_app() -> (String, String, Option<String>, Option<crate::browser_source::Context>) {
     let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
-        return (String::new(), String::new(), None);
+        return (String::new(), String::new(), None, None);
     };
     let name = app
         .localizedName()
@@ -1535,7 +1572,10 @@ fn front_app() -> (String, String, Option<String>) {
         .map(|s| s.to_string())
         .unwrap_or_default();
     let path = app.bundleURL().and_then(|u| u.path()).map(|s| s.to_string());
-    (name, bundle, path)
+    let context = if crate::browser_source::supports(&bundle) {
+        app.launchDate().map(|date| crate::browser_source::Context { pid: app.processIdentifier(), bundle: bundle.clone(), launched: date.timeIntervalSince1970() })
+    } else { None };
+    (name, bundle, path, context)
 }
 
 fn percent_decode(input: &str) -> String {

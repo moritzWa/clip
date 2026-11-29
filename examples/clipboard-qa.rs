@@ -2,6 +2,8 @@
 //! user's global clipboard. Arguments are generated PNG and JPEG fixtures.
 #[path = "../src/clipboard.rs"]
 mod clipboard;
+#[path = "../src/browser_source.rs"]
+mod browser_source;
 
 use objc2::AnyThread;
 use objc2_app_kit::{NSImage, NSPasteboard};
