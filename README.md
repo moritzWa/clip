@@ -14,6 +14,8 @@ the current interface; the video shows an earlier build. All content is syntheti
 - Keeps local history without an automatic expiry limit.
 - Searches text, links, and text recognized inside screenshots with Apple Vision.
 - Shows screenshot thumbnails, including screenshots copied as image files, selectable text, and native Quick Look document previews.
+- Captures an existing image copied as an absolute file path, including temporary
+  Quick Look share images. Image bytes are kept even if the original is deleted.
 - Fetches cached link cards with a title, description and preview image. Search
   matches that metadata and the resolved URL, including shortened Maps links.
 - Shows website favicons for links and the source-app icon for plain text.

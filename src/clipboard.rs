@@ -3,6 +3,7 @@
 use objc2::{AnyThread, rc::Retained};
 use objc2_app_kit::{NSImage, NSPasteboard};
 use objc2_foundation::{NSData, NSString};
+use std::{io::Read, path::Path};
 
 const MAX_ATTEMPTS: u8 = 60; // Three seconds at the panel's 50 ms polling interval.
 const SETTLE_ATTEMPTS: u8 = 5;
@@ -86,12 +87,24 @@ impl Capture {
         if !self.text_done {
             if let Some(text) = pb.stringForType(&NSString::from_str("public.utf8-plain-text")) {
                 let text = text.to_string();
+                // Finder/Quick Look can copy only an absolute temporary image
+                // path. Snapshot the bytes now, before its share file disappears.
+                // A failed/missing/non-image path remains ordinary text.
+                if !self.image_done {
+                    if let Some(image) = image_at_plain_path(&text) {
+                        self.text_done = true;
+                        self.image_done = true;
+                        self.file_done = true;
+                        payload.file_url = url::Url::from_file_path(&text).ok().map(Into::into);
+                        payload.image = Some(image);
+                    }
+                }
                 // Browser address bars copy local URLs as plain text, not as
                 // native files. Suppress the duplicate URL only when the
                 // pasteboard actually advertises a native file representation.
                 let native_file_url =
                     text.starts_with("file://") && types.iter().any(|t| t == "public.file-url");
-                if !text.is_empty() && !native_file_url {
+                if !self.text_done && !text.is_empty() && !native_file_url {
                     self.text_done = true;
                     payload.text = Some(text);
                 }
@@ -138,6 +151,45 @@ impl Capture {
     }
 }
 
+fn image_at_plain_path(text: &str) -> Option<(Vec<u8>, &'static str)> {
+    if text.len() > 4096 || text.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    let path = Path::new(text);
+    if !path.is_absolute() {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "webp" | "heic" | "heif" | "avif" | "bmp"
+    ) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 40_000_000 {
+        return None;
+    }
+    // Bound reads even if the provider grows the file after metadata was read.
+    let mut bytes = Vec::new();
+    file.take(40_000_001).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > 40_000_000 {
+        return None;
+    }
+    let data = NSData::from_vec(bytes);
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    let (normalized, kind) = if ext == "png" {
+        (data, "png")
+    } else {
+        (image.TIFFRepresentation()?, "tiff")
+    };
+    if normalized.length() == 0 || normalized.length() > 40_000_000 {
+        return None;
+    }
+    Some((normalized.to_vec(), kind))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +197,112 @@ mod tests {
     // AppKit pasteboard creation can alias during concurrent calls in one process.
     // Keep native pasteboard tests isolated from one another as well as the user.
     static PASTEBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct PathFixture(std::path::PathBuf);
+    impl PathFixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "clip-path-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for PathFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn quicklook_plain_jpg_path_captures_image_before_temporary_file_disappears() {
+        let _guard = PASTEBOARD_LOCK.lock().unwrap();
+        let fixture = PathFixture::new();
+        let path = fixture.0.join("share image 100%.JPG");
+        std::fs::write(
+            &path,
+            include_bytes!("../tests/fixtures/synthetic-image.jpg"),
+        )
+        .unwrap();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let text_type = NSString::from_str("public.utf8-plain-text");
+        let file_type = NSString::from_str("public.file-url");
+        let mut capture = Capture::new(pb.changeCount());
+        for native in [false, true] {
+            let types = if native {
+                vec![text_type.clone(), file_type.clone()]
+            } else {
+                vec![text_type.clone()]
+            };
+            unsafe {
+                pb.declareTypes_owner(&NSArray::from_retained_slice(&types), None);
+            }
+            assert!(pb.setString_forType(&NSString::from_str(path.to_str().unwrap()), &text_type));
+            let expected_url = url::Url::from_file_path(&path).unwrap().to_string();
+            if native {
+                assert!(pb.setString_forType(&NSString::from_str(&expected_url), &file_type));
+            }
+            assert!(capture.begin(pb.changeCount(), Some("Finder".into())));
+            let payload = capture.read(&pb);
+            assert!(
+                payload.text.is_none(),
+                "a copied image path must not become a duplicate text entry"
+            );
+            assert_eq!(payload.file_url.as_deref(), Some(expected_url.as_str()));
+            let (bytes, kind) = payload
+                .image
+                .expect("Quick Look path must capture image data");
+            assert_eq!(kind, "tiff");
+            if native {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert!(NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(bytes)).is_some());
+            assert!(capture.begin(pb.changeCount(), None));
+            let repeated = capture.read(&pb);
+            assert!(
+                repeated.text.is_none() && repeated.image.is_none() && repeated.file_url.is_none()
+            );
+        }
+        pb.clearContents();
+    }
+
+    #[test]
+    fn missing_invalid_and_multiline_image_paths_stay_text() {
+        let _guard = PASTEBOARD_LOCK.lock().unwrap();
+        let fixture = PathFixture::new();
+        let invalid = fixture.0.join("invalid.JPG");
+        std::fs::write(&invalid, b"not an image").unwrap();
+        let valid = fixture.0.join("valid.JPG");
+        std::fs::write(
+            &valid,
+            include_bytes!("../tests/fixtures/synthetic-image.jpg"),
+        )
+        .unwrap();
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let text_type = NSString::from_str("public.utf8-plain-text");
+        let mut capture = Capture::new(pb.changeCount());
+        for text in [
+            fixture.0.join("missing.JPG").display().to_string(),
+            invalid.display().to_string(),
+            format!("{}\nnotes", valid.display()),
+            "relative.JPG".into(),
+        ] {
+            unsafe {
+                pb.declareTypes_owner(&NSArray::from_retained_slice(&[text_type.clone()]), None);
+            }
+            assert!(pb.setString_forType(&NSString::from_str(&text), &text_type));
+            assert!(capture.begin(pb.changeCount(), Some("Finder".into())));
+            let payload = capture.read(&pb);
+            assert_eq!(payload.text.as_deref(), Some(text.as_str()));
+            assert!(payload.image.is_none() && payload.file_url.is_none());
+        }
+        pb.clearContents();
+    }
 
     #[test]
     fn consecutive_local_file_urls_copied_as_text_are_captured() {

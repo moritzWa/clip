@@ -22,6 +22,13 @@ including percent escapes, without repeat captures on polling. The test failed
 before the fix. A native file copy with a duplicate text URL must still produce
 only the native file representation, not an extra text entry.
 
+A synthetic uppercase `.JPG` copied as a plain absolute path must produce image
+data, not a text row. The same path with a native file representation must not
+duplicate the row. Spaces and percent signs round-trip in the file URL, repeated
+polls do not recapture it, and the captured TIFF still decodes after the source
+file is deleted. Missing files, invalid images, multiline text and relative paths
+remain text. The path-only regression fails with the capture fix removed.
+
 ## Native checks
 
 Native UI checks ran in an isolated macOS 26 VM with synthetic history and audio
