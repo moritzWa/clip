@@ -1,9 +1,9 @@
 //! Spotlight-sized geometry, in points rather than screenshot pixels.
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::*;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString};
 
 pub const WIDTH: f64 = 1000.0;
 pub const HEIGHT: f64 = 650.0;
@@ -38,7 +38,10 @@ impl PanelSurface {
 }
 
 pub fn panel_window_size(available: NSSize) -> NSSize {
-    NSSize::new(WIDTH.min(available.width * 0.94), HEIGHT.min(available.height * 0.92))
+    NSSize::new(
+        WIDTH.min(available.width * 0.94),
+        HEIGHT.min(available.height * 0.92),
+    )
 }
 
 pub fn preview_window_size(available: NSSize) -> NSSize {
@@ -178,6 +181,7 @@ impl ClipRow {
 
 pub fn cell(
     title: &str,
+    matches: &[(usize, usize)],
     kind: &str,
     thumbnail: Option<&NSImage>,
     marked: bool,
@@ -209,6 +213,35 @@ pub fn cell(
     tile.addSubview(&icon);
     view.addSubview(&tile);
     let text = label(&title.replace('\n', " "), 13.0, mtm);
+    if !matches.is_empty() {
+        let attributed = NSMutableAttributedString::initWithString(
+            NSMutableAttributedString::alloc(),
+            &NSString::from_str(title),
+        );
+        // Keep system colors and native selection behavior. Emphasize only
+        // matching words; no extra badges or nested rounded surfaces.
+        unsafe {
+            attributed.addAttribute_value_range(
+                NSFontAttributeName,
+                &NSFont::systemFontOfSize(13.0),
+                NSRange::new(0, title.encode_utf16().count()),
+            );
+            attributed.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                &NSColor::labelColor(),
+                NSRange::new(0, title.encode_utf16().count()),
+            );
+            for &(start, len) in matches {
+                attributed.addAttribute_value_range(
+                    NSFontAttributeName,
+                    &NSFont::boldSystemFontOfSize(13.0),
+                    NSRange::new(start, len),
+                );
+            }
+        }
+        text.setAttributedStringValue(&attributed);
+    }
+    text.setToolTip(Some(&NSString::from_str(title)));
     text.setFrame(rect(34.0, 6.0, LIST_WIDTH - 76.0, 18.0));
     text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     view.addSubview(&text);

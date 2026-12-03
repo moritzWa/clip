@@ -131,7 +131,11 @@ define_class!(
                 .cloned();
             hit.map(|hit| {
                 let link = if hit.kind == "link" { self.ivars().store.borrow().link(&hit.id) } else { None };
-                let title = link.as_ref().filter(|m| !m.title.is_empty()).map(|m| m.title.clone()).unwrap_or_else(|| self.ivars().store.borrow().list_title(&hit));
+                let (title, matches) = if let Some(excerpt) = hit.excerpt.as_deref() {
+                    store::excerpt_spans(excerpt)
+                } else {
+                    (link.as_ref().filter(|m| !m.title.is_empty()).map(|m| m.title.clone()).unwrap_or_else(|| self.ivars().store.borrow().list_title(&hit)), Vec::new())
+                };
                 let thumbnail = if hit.kind == "image" || hit.kind == "file" {
                     let path = self.ivars().store.borrow().thumbnail_path(&hit.id);
                     path.and_then(|path| self.ivars().thumbnails.borrow_mut().get(&path))
@@ -140,7 +144,7 @@ define_class!(
                 } else {
                     self.ivars().app_icons.borrow_mut().path(&hit.source, &hit.source_path).and_then(|p| self.ivars().thumbnails.borrow_mut().get(&p))
                 };
-                design::cell(&title, &hit.kind, thumbnail.as_deref(), self.ivars().marked.borrow().contains(&hit.id), self.mtm())
+                design::cell(&title, &matches, &hit.kind, thumbnail.as_deref(), self.ivars().marked.borrow().contains(&hit.id), self.mtm())
             })
         }
 

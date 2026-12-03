@@ -13,6 +13,9 @@ the current interface; the video shows an earlier build. All content is syntheti
 
 - Keeps local history without an automatic expiry limit.
 - Searches text, links, and text recognized inside screenshots with Apple Vision.
+- Treats spaces and punctuation alike in search. Exact phrases rank first,
+  followed by nearby words and loose prefixes, with original text ahead of OCR
+  within each tier. Results show the matching passage with bold matches.
 - Shows screenshot thumbnails, including screenshots copied as image files, selectable text, and native Quick Look document previews.
 - Captures an existing image copied as an absolute file path, including temporary
   Quick Look share images. Image bytes are kept even if the original is deleted.

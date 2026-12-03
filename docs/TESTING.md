@@ -6,6 +6,21 @@
 cargo test --locked
 ```
 
+Search regressions compare `reason pro`, `reason-pro`, Unicode dashes and other
+punctuation. They verify phrase/near/prefix ranking, original-text preference
+over a newer OCR screenshot, no duplicate or missing results across tier limits,
+type-filter-before-limit, matching excerpts, UTF-16 highlight ranges and unchanged
+paste payloads. Search uses disjoint FTS5 passes in rowid order, not a sort over
+every broad match. Excerpts are generated only for returned rows in the same
+MATCH cursor. No embeddings, network calls or schema rebuilds are required.
+
+Two explicit 100k-entry debug benchmark runs measured p95 of 1.2 to 1.9 ms for
+common terms, 1.2 to 2.7 ms for phrases, 1.1 to 2.3 ms for hyphenated phrases,
+11.3 to 19.4 ms for broad prefix fallback and 34.4 to 53.9 ms for a deliberately
+broad proximity query. Empty/missing searches stayed below 0.6 ms. These are
+storage/search/excerpt timings, not UI frame timings. Composed and decomposed
+accents, including macOS filenames, have separate regression coverage.
+
 The suite covers whitespace preservation, readable list titles for old imports,
 deduplication, transaction rollback, OCR indexing, safe FTS queries, copy-order
 selection, zoom geometry, video-file detection, and scrubber bounds. The

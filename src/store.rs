@@ -14,6 +14,7 @@ pub struct Hit {
     pub source: String,
     pub source_path: String,
     pub kind: String,
+    pub excerpt: Option<String>,
 }
 
 pub struct Preview {
@@ -237,25 +238,10 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
-        let fts = fts_query(query);
-        if fts.is_empty() {
+        if search_terms(query).is_empty() {
             return self.recent(limit);
         }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT e.id, COALESCE(e.title, ''), e.created_at, COALESCE(e.source_name, ''), COALESCE(e.categories, ''), COALESCE(e.source_path, '')
-                 FROM entry_search s JOIN entries e ON e.id = s.entry_id
-                 WHERE entry_search MATCH ?1
-                 ORDER BY s.rowid DESC LIMIT ?2",
-            )
-            .expect("search");
-        stmt.query_map(params![fts, limit as i64], row_hit)
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            .unwrap_or_else(|error| {
-                eprintln!("clip: search failed: {error}");
-                Vec::new()
-            })
+        self.filtered(query, limit, None)
     }
 
     /// Apply type constraints before LIMIT, across the database rather than
@@ -282,27 +268,57 @@ impl Store {
             }
             _ => "1".into(),
         };
-        let fts = fts_query(query);
-        let (join, search, order) = if fts.is_empty() {
-            (
-                "",
-                "?1 = ''",
-                "COALESCE(e.updated_at,e.created_at) DESC,e.id DESC",
-            )
-        } else {
-            (
-                "JOIN entry_search s ON s.entry_id=e.id",
-                "entry_search MATCH ?1",
-                "s.rowid DESC",
-            )
-        };
+        let terms = search_terms(query);
+        if terms.is_empty() {
+            let sql = format!(
+                "SELECT e.id,COALESCE(e.title,''),e.created_at,COALESCE(e.source_name,''),COALESCE(e.categories,''),COALESCE(e.source_path,'') FROM entries e WHERE {predicate} ORDER BY COALESCE(e.updated_at,e.created_at) DESC,e.id DESC LIMIT ?1"
+            );
+            return self
+                .conn
+                .prepare_cached(&sql)
+                .expect("filtered history")
+                .query_map([limit as i64], row_hit)
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+        }
+        self.ranked_search(&terms, limit, &predicate)
+    }
+
+    fn ranked_search(&self, terms: &[String], limit: usize, predicate: &str) -> Vec<Hit> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let tiers = search_tiers(terms);
+        // Keep work on the FTS index. No payload scan, per-row Rust scoring,
+        // network call, embeddings or index rebuild on the typing path.
+        // Separate native and OCR passes retain FTS5's descending-rowid fast
+        // path. A CASE expression in ORDER BY would sort every broad match.
+        // Snippets are evaluated only for the limited result rows, in the same
+        // MATCH cursor, rather than reopening a broad posting list per result.
         let sql = format!(
-            "SELECT e.id,COALESCE(e.title,''),e.created_at,COALESCE(e.source_name,''),COALESCE(e.categories,''),COALESCE(e.source_path,'') FROM entries e {join} WHERE {search} AND ({predicate}) ORDER BY {order} LIMIT ?2"
+            "SELECT e.id,COALESCE(e.title,''),e.created_at,COALESCE(e.source_name,''),COALESCE(e.categories,''),COALESCE(e.source_path,''),snippet(entry_search,-1,char(1),char(2),'…',24) FROM entry_search s JOIN entries e ON e.id=s.entry_id WHERE entry_search MATCH ?1 AND ({predicate}) AND (CASE WHEN COALESCE(e.categories,'') LIKE '%\"image\"%' THEN 1 ELSE 0 END)=?3 ORDER BY s.rowid DESC LIMIT ?2"
         );
-        let mut stmt = self.conn.prepare(&sql).expect("filtered history");
-        stmt.query_map(params![fts, limit as i64], row_hit)
-            .map(|rows| rows.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+        let Ok(mut stmt) = self.conn.prepare_cached(&sql) else {
+            return Vec::new();
+        };
+        let mut results = Vec::with_capacity(limit.min(200));
+        for fts in tiers {
+            for is_ocr in [0, 1] {
+                let remaining = limit - results.len();
+                let rows = stmt.query_map(params![fts, remaining as i64, is_ocr], |r| {
+                    let mut hit = row_hit(r)?;
+                    hit.excerpt = Some(compact_excerpt(&r.get::<_, String>(6)?));
+                    Ok(hit)
+                });
+                if let Ok(rows) = rows {
+                    results.extend(rows.flatten());
+                }
+                if results.len() >= limit {
+                    return results;
+                }
+            }
+        }
+        results
     }
 
     pub fn preview(&self, id: &str) -> Option<Preview> {
@@ -700,25 +716,96 @@ fn row_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
         source: r.get(3)?,
         source_path: r.get(5)?,
         kind: kind.into(),
+        excerpt: None,
     })
 }
 
-fn fts_query(query: &str) -> String {
+fn search_terms(query: &str) -> Vec<String> {
+    // unicode61 treats punctuation as token separators. Use the same boundary
+    // for spaces, hyphens, dots and underscores rather than quoting accidental
+    // phrases for just one spelling. Bound parser work for pasted queries.
     query
-        .split_whitespace()
-        .filter_map(|token| {
-            let clean: String = token
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.' || *c == '@')
-                .collect();
-            if clean.is_empty() {
-                None
-            } else {
-                Some(format!("\"{clean}\"*"))
-            }
-        })
+        .char_indices()
+        .take_while(|(i, _)| *i < 1024)
+        .map(|(_, c)| c)
+        .collect::<String>()
+        .split(|c: char| !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c))
+        .filter(|s| !s.is_empty())
+        .take(16)
+        .map(|s| s.chars().take(128).collect())
+        .collect()
+}
+
+fn search_tiers(terms: &[String]) -> Vec<String> {
+    let phrase = format!("\"{}\"", terms.join(" "));
+    let prefix = terms
+        .iter()
+        .map(|s| format!("\"{s}\"*"))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" AND ");
+    if terms.len() == 1 {
+        return vec![phrase.clone(), format!("({prefix}) NOT ({phrase})")];
+    }
+    let near = format!(
+        "NEAR({}, 6)",
+        terms
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    vec![
+        phrase.clone(),
+        format!("({near}) NOT ({phrase})"),
+        format!("({prefix}) NOT (({phrase}) OR ({near}))"),
+    ]
+}
+
+fn compact_excerpt(raw: &str) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<_> = flat.chars().collect();
+    let first = chars.iter().position(|c| *c == '\u{1}').unwrap_or(0);
+    // Keep the first match visible in a narrow, single-line result row.
+    let start = first.saturating_sub(20);
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push('…');
+    }
+    excerpt.extend(chars.iter().skip(start).take(240));
+    if chars.len() > start + 240 {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// Native attributed-string offsets use UTF-16, not Rust UTF-8 byte indices.
+pub fn excerpt_spans(marked: &str) -> (String, Vec<(usize, usize)>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut start = None;
+    let mut offset = 0;
+    for c in marked.chars() {
+        match c {
+            '\u{1}' => start = Some(offset),
+            '\u{2}' => {
+                if let Some(s) = start.take() {
+                    if offset > s {
+                        spans.push((s, offset - s));
+                    }
+                }
+            }
+            _ => {
+                text.push(c);
+                offset += c.len_utf16();
+            }
+        }
+    }
+    if let Some(s) = start {
+        if offset > s {
+            spans.push((s, offset - s));
+        }
+    }
+    (text, spans)
 }
 
 fn hex_hash(bytes: &[u8]) -> String {
@@ -799,6 +886,111 @@ pub fn format_when(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phrase_and_hyphen_searches_rank_original_above_ocr_and_loose_matches() {
+        let mut f = Fixture::new();
+        let original = "Unrelated opening. We want to rank for Reason Pro today.";
+        f.store.insert_text(original, None);
+        let original_id = f.store.recent(1)[0].id.clone();
+        f.store.insert_image(b"synthetic OCR fixture", "png", None);
+        let image_id = f.store.recent(1)[0].id.clone();
+        f.store
+            .finish_ocr(&crate::ocr::Completed {
+                id: image_id.clone(),
+                text: Ok("Reason Pro screenshot".into()),
+            })
+            .unwrap();
+        f.store
+            .insert_text("Reason is useful for this pro project", None);
+        let near_id = f.store.recent(1)[0].id.clone();
+        f.store
+            .insert_text("Reasoning about professional services", None);
+        let loose_id = f.store.recent(1)[0].id.clone();
+        let expected = vec![original_id.clone(), image_id, near_id, loose_id];
+        for query in [
+            "reason pro",
+            "reason-pro",
+            "reason—pro",
+            "reason_pro",
+            "reason.pro",
+        ] {
+            let hits = f.store.search(query, 10);
+            assert_eq!(
+                hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+                expected,
+                "{query}"
+            );
+            let excerpt = hits[0].excerpt.as_ref().unwrap();
+            let (text, spans) = excerpt_spans(excerpt);
+            assert!(text.contains("Reason Pro"));
+            assert!(!spans.is_empty());
+            assert_eq!(f.store.preview(&hits[0].id).unwrap().text, original);
+            assert_eq!(f.store.search(query, 1)[0].id, original_id);
+            assert_eq!(f.store.filtered(query, 1, Some("image"))[0].kind, "image");
+        }
+    }
+
+    #[test]
+    fn relevance_tiers_fill_the_limit_without_duplicates_or_prefix_drops() {
+        let mut f = Fixture::new();
+        for i in 0..5 {
+            f.store.insert_text(&format!("exact reason pro {i}"), None);
+        }
+        for i in 0..5 {
+            f.store
+                .insert_text(&format!("near reason for this pro {i}"), None);
+        }
+        for i in 0..5 {
+            f.store
+                .insert_text(&format!("loose reasoning professional {i}"), None);
+        }
+        let hits = f.store.search("reason pro", 12);
+        assert_eq!(hits.len(), 12);
+        assert_eq!(
+            hits.iter()
+                .map(|h| &h.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            12
+        );
+        assert!(hits[..5].iter().all(|h| h.title.starts_with("exact")));
+        assert!(hits[5..10].iter().all(|h| h.title.starts_with("near")));
+        assert!(hits[10..].iter().all(|h| h.title.starts_with("loose")));
+        assert_eq!(f.store.search("reason pr", 20).len(), 15);
+        assert!(f.store.search("reason pro", 0).is_empty());
+        assert!(f.store.search("(\" NOT OR ***)", 10).is_empty());
+    }
+
+    #[test]
+    fn excerpt_highlights_use_utf16_and_do_not_change_unicode_text() {
+        let (text, spans) = excerpt_spans("😀 café \u{1}Reason\u{2} \u{1}Pro\u{2}");
+        assert_eq!(text, "😀 café Reason Pro");
+        assert_eq!(spans, [(8, 6), (15, 3)]);
+        let raw = format!("{}\u{1}needle\u{2}", "x".repeat(1000));
+        let excerpt = compact_excerpt(&raw);
+        assert!(excerpt.chars().count() < 250);
+        assert!(excerpt.contains("needle"));
+    }
+
+    #[test]
+    fn composed_and_decomposed_accents_remain_searchable_in_text_and_filenames() {
+        let mut f = Fixture::new();
+        f.store.insert_text("Résumé.pdf", None);
+        let id = f.store.recent(1)[0].id.clone();
+        for query in ["résumé.pdf", "Résumé.pdf", "resume pdf", "résumé-pdf"] {
+            assert_eq!(f.store.search(query, 10)[0].id, id, "{query}");
+        }
+        f.store.insert_text("Résumé notes and café followup", None);
+        for query in [
+            "Résumé notes",
+            "résumé notes",
+            "café followup",
+            "café-followup",
+        ] {
+            assert!(!f.store.search(query, 10).is_empty(), "{query}");
+        }
+    }
 
     #[test]
     fn source_urls_are_searchable_and_late_results_cannot_cross_copies() {
@@ -1357,6 +1549,10 @@ mod tests {
             ("recent", ""),
             ("rare", "bucket999"),
             ("common", "clipboard"),
+            ("phrase", "synthetic clipboard"),
+            ("hyphen", "synthetic-clipboard"),
+            ("near", "clipboard project"),
+            ("prefix", "clipb proj"),
             ("miss", "missingvalue"),
         ] {
             let mut times = Vec::new();
